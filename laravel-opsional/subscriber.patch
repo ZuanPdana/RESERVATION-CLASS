@@ -1,0 +1,31 @@
+--- a/app/Services/PhpMqttTransport.php
++++ b/app/Services/PhpMqttTransport.php
+@@ -27,7 +27,9 @@
+ 
+     public function publish(string $topic, array $payload): void
+     {
+-        $client = $this->client();
++        // An HTTP publisher must not disconnect the running mqtt:subscribe worker.
++        // A result sent by the worker itself reuses its existing connection.
++        $client = $this->client(publisher: true);
+         $client->publish($topic, json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), 1, false);
+     }
+ 
+@@ -60,7 +62,7 @@
+         $client?->disconnect();
+     }
+ 
+-    private function client(): MqttClient
++    private function client(bool $publisher = false): MqttClient
+     {
+         if ($this->client) {
+             return $this->client;
+@@ -70,7 +72,7 @@
+         $client = new MqttClient(
+             (string) $settings->host,
+             $settings->port,
+-            (string) config('emqx.client_id'),
++            $publisher ? 'web-'.bin2hex(random_bytes(8)) : (string) config('emqx.client_id'),
+         );
+         $client->connect($this->connectionSettings($settings), true);
+ 

@@ -1,0 +1,70 @@
+--- a/app/Console/Commands/MqttSubscribeCommand.php
++++ b/app/Console/Commands/MqttSubscribeCommand.php
+@@ -40,10 +40,17 @@
+ 
+                 if (! $connected) {
+                     $this->subscribe($transport, $telemetry);
++                    $sent = [];
++                    $lastScheduleCheck = 0;
+                     $connected = true;
+                 }
+ 
+                 $transport->loop(1);
++
++                if (time() - $lastScheduleCheck >= 2) {
++                    $lastScheduleCheck = time();
++                    $this->publishSchedules($transport, $sent);
++                }
+ 
+                 if (time() - $lastRecorded >= 10) {
+                     $health->recordSubscriberHeartbeat();
+@@ -61,6 +68,49 @@
+         $transport->disconnect();
+ 
+         return self::SUCCESS;
++    }
++
++    /** Refresh active end times, including cancellations, through this worker's MQTT connection. */
++    private function publishSchedules(MqttTransport $transport, array &$sent): void
++    {
++        $now = now('UTC')->toImmutable();
++        $stamp = $now->getTimestampMs();
++        $devices = Device::query()->where('is_active', true)->where('status', 'online')
++            ->with(['activePairing.room.reservations' => fn ($query) => $query
++                ->whereIn('status', ['confirmed', 'completed'])
++                ->where('starts_at', '<=', $now)
++                ->where('ends_at', '>=', $now->subSeconds(10))])
++            ->get();
++
++        $current = [];
++        foreach ($devices as $device) {
++            $pair = $device->activePairing;
++            if (! $pair?->room) {
++                continue;
++            }
++            $end = $previous = 0;
++            foreach ($pair->room->reservations as $booking) {
++                $at = $booking->ends_at->getTimestampMs();
++                if ($at <= $stamp && $at > $stamp - 10000 && $booking->ends_at->gte($pair->paired_at)) {
++                    $previous = max($previous, $at);
++                } elseif ($at > $stamp && $booking->status === 'confirmed') {
++                    $end = $end ? min($end, $at) : $at;
++                }
++            }
++            $id = $device->device_id;
++            $data = [
++                'pairing_revision' => (int) $pair->pairing_revision,
++                'end_ms' => $end,
++                'previous_ms' => $previous,
++            ];
++            $last = $sent[$id] ?? null;
++            if (! $last || $last['data'] !== $data || $stamp - $last['at'] >= 15000) {
++                $transport->publish("rooms/v1/devices/{$id}/schedule", $data + ['issued_ms' => $stamp]);
++                $last = ['data' => $data, 'at' => $stamp];
++            }
++            $current[$id] = $last;
++        }
++        $sent = $current;
+     }
+ 
+     private function subscribe(MqttTransport $transport, DeviceTelemetry $telemetry): void

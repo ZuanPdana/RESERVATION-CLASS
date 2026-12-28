@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <LiquidCrystal_I2C.h>
 #include <PCF8574.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -56,6 +57,51 @@ uint32_t lastWifiAttempt = 0;
 uint32_t lastMqttAttempt = 0;
 uint32_t lastKeypadAttempt = 0;
 bool firstConnect = true;
+
+LiquidCrystal_I2C lcd(Config::LCD_ADDRESS, 16, 2);
+bool lcdReady = false;
+const char *notice = nullptr;
+uint32_t noticeAt = 0;
+
+void showNotice(const char *text) {
+    notice = text;
+    noticeAt = millis();
+}
+
+void lcdLine(uint8_t row, const char *text) {
+    static char previous[2][17] = {};
+    char line[17];
+    snprintf(line, sizeof(line), "%-16.16s", text);
+    if (!strcmp(previous[row], line)) return;
+    lcd.setCursor(0, row);
+    lcd.print(line);
+    memcpy(previous[row], line, sizeof(line));
+}
+
+void serviceDisplay() {
+    if (!lcdReady) return;
+    DoorReading reading;
+    bool active;
+    const bool known = door.snapshot(reading, active);
+    char header[17];
+    snprintf(header, sizeof(header), "%.7s %s", Config::DEVICE_ID,
+             Config::BENCH_TEST ? "Uji" : sessionReady ? "Online" : "Offline");
+    lcdLine(0, header);
+    if (active) lcdLine(1, "Silakan buka");
+    else if (known && !reading.closed) lcdLine(1, "Pintu terbuka");
+    else if (!keypadReady) lcdLine(1, "Cek keypad");
+    else if (pending.active()) lcdLine(1, "Memeriksa...");
+    else if (input.invalid) lcdLine(1, "A untuk reset");
+    else if (input.count) {
+        char masked[17];
+        snprintf(masked, sizeof(masked), "Kode: %.*s", int(input.count), "******");
+        lcdLine(1, masked);
+    } else if (notice && millis() - noticeAt < 2500) lcdLine(1, notice);
+    else {
+        notice = nullptr;
+        lcdLine(1, sessionReady ? "Kode / # masuk" : "Akses lokal");
+    }
+}
 
 bool validConfiguration() {
     const size_t length = strlen(Config::DEVICE_ID);
@@ -134,6 +180,7 @@ void onMessage(MQTTClient *, char topic[], char payload[], int length) {
                                               Config::RESPONSE_TIMEOUT_MS, allowed);
     if (result) {
         keypadGranted = allowed;
+        if (!allowed) showNotice("Akses ditolak");
         Serial.println(result);
         if (pending.reason[0]) Serial.println(pending.reason);
     }
@@ -285,8 +332,9 @@ void serviceDoor() {
     }
 }
 
-const char *pulseRelay() {
-    const char *error = door.unlock();
+const char *pulseRelay(bool direct = false) {
+    const char *error = door.unlock(direct);
+    if (error) showNotice("Belum bisa buka");
     if (error) Serial.printf("Relay tidak diaktifkan: %s.\n", error);
     else {
         lastOutput = true;
@@ -296,7 +344,7 @@ const char *pulseRelay() {
 }
 
 void serviceFinish() {
-    if (door.takeRelayFault()) Serial.println("Gagal mematikan relay; penutupan belum dikonfirmasi.");
+    if (door.takeRelayFault()) Serial.println("Kontrol GPIO relay gagal.");
     if (!sessionReady) return;
     if (finishQueued) {
         finishQueued = false;
@@ -360,7 +408,8 @@ void serviceAccess() {
         dropSession();
         return;
     }
-    if (keypadGranted) {
+    // Dahulukan lock agar keputusan keypad yang tertunda tidak membuka kembali pintu.
+    if (keypadGranted && !(manualPending && manual.lockRequested)) {
         keypadGranted = false;
         if (millis() - pending.sentAt < Config::RESPONSE_TIMEOUT_MS) pulseRelay();
         else Serial.println("Keputusan sudah terlambat.");
@@ -369,14 +418,25 @@ void serviceAccess() {
     const ManualCommand command = manual;
     manualPending = false;
     const char *reason = guard.check(command, time(nullptr), connectedSince, esp_timer_get_time());
-    if (!reason) reason = pulseRelay();
-    else Serial.printf("Perintah ditolak: %s.\n", reason);
+    if (!reason && command.lockRequested) {
+        keypadGranted = false;
+        pending.cancel();
+        input.clear();
+        reason = door.lock();
+        refreshDoor = true;
+        if (!reason) Serial.println("LOCK: relay OFF, sensor pintu tertutup.");
+    } else if (!reason) {
+        reason = pulseRelay(true);
+    }
+    if (reason) Serial.printf("Perintah ditolak: %s.\n", reason);
 
     // Laravel DeviceTelemetry::ack mencatat pulsa. Posisi berasal dari Hall.
     StaticJsonDocument<256> ack;
     ack["command_id"] = command.id;
     ack[reason ? "rejected" : "executed"] = true;
-    ack["reason"] = reason ? reason : "Pulsa buka kunci dimulai";
+    ack["reason"] = reason ? reason : (command.lockRequested
+        ? "Relay OFF, pintu tertutup. Posisi baut tidak diketahui."
+        : "Pulsa buka kunci dimulai");
     char packet[224];
     serializeJson(ack, packet, sizeof(packet));
     if (!mqtt.publish(ackTopic, packet, false, 1)) dropSession();
@@ -385,11 +445,13 @@ void serviceAccess() {
 void submitRequest(const char *type) {
     char utc[24];
     if (!sessionReady || !mqtt.connected() || !utcNow(utc, sizeof(utc))) {
+        showNotice("Belum terhubung");
         Serial.println("Belum tersambung. Input tidak dikirim.");
         return;
     }
     // Hindari menghabiskan kode sekali pakai saat pintu sudah terbuka.
     if (const char *reason = door.blocked()) {
+        showNotice("Tunggu sebentar");
         Serial.printf("Permintaan tidak dikirim: %s.\n", reason);
         return;
     }
@@ -463,6 +525,15 @@ void setup() {
                   Config::HALL_PIN, Config::RELAY_PIN, (unsigned long)Config::UNLOCK_MS);
     Wire.begin(Config::I2C_SDA, Config::I2C_SCL, 100000);
     initKeypad();
+    Wire.beginTransmission(Config::LCD_ADDRESS);
+    lcdReady = Wire.endTransmission() == 0;
+    if (lcdReady) {
+        lcd.init();
+        lcd.backlight();
+        serviceDisplay();
+    }
+    Serial.printf("LCD 0x%02X: %s, tombol keluar GPIO%d\n", Config::LCD_ADDRESS,
+                  lcdReady ? "siap" : "tidak terdeteksi", Config::EXIT_PIN);
     Serial.println("# = Enter/kirim, * = hapus satu, A = reset.");
     if (Config::BENCH_TEST) {
         Serial.println("UJI MEJA. Jaringan mati. U untuk relay tanpa solenoid, B untuk simulasi akhir reservasi.");
@@ -470,7 +541,7 @@ void setup() {
     }
     networkEnabled = validConfiguration();
     if (!networkEnabled) {
-        Serial.println("Mode lokal Hall dan keypad. Relay diblokir. Periksa Config.h sebelum menghubungkan web.");
+        Serial.println("Mode lokal. Tombol keluar aktif. Periksa Config.h untuk akses web.");
         return;
     }
     tls.setCACert(rootCA);
@@ -502,6 +573,7 @@ void loop() {
     const uint32_t now = millis();
     if (pending.expired(now, Config::RESPONSE_TIMEOUT_MS)) {
         pending.cancel();
+        showNotice("Waktu habis");
         Serial.println("Tidak ada balasan. Periksa mqtt:subscribe, ID perangkat dan ACL.");
     }
     if (input.expired(now, Config::INPUT_TIMEOUT_MS)) {
@@ -509,5 +581,6 @@ void loop() {
         Serial.println("Waktu input habis.");
     }
     serviceKeypad();
+    serviceDisplay();
     yield();
 }

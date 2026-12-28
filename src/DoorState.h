@@ -8,6 +8,7 @@ struct DoorState {
     bool known = false;
     bool closed = false;
     bool energised = false;
+    bool manualPulse = false;
     bool cooling = false;
     uint32_t changedAt = 0;
     uint32_t pulseAt = 0;
@@ -25,7 +26,7 @@ struct DoorState {
             known = true;
             closed = rawClosed;
         }
-        if (energised && (!closed || now - pulseAt >= duration)) energised = false;
+        if (energised && ((!manualPulse && !closed) || now - pulseAt >= duration)) energised = false;
         if (cooling && now - pulseAt >= cooldown) cooling = false;
         return changed;
     }
@@ -39,8 +40,11 @@ struct DoorState {
         return nullptr;
     }
 
-    const char *start(bool reading, uint32_t now, uint32_t debounce) {
-        if (const char *why = blocked(reading, now, debounce)) return why;
+    const char *start(bool reading, uint32_t now, uint32_t debounce, bool direct = false) {
+        if (direct) {
+            if (energised || cooling) return "Relay masih aktif atau dalam jeda";
+        } else if (const char *why = blocked(reading, now, debounce)) return why;
+        manualPulse = direct;
         pulseAt = now;
         cooling = energised = true;
         return nullptr;

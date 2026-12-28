@@ -6,6 +6,7 @@
 #include <freertos/queue.h>
 #include "Config.h"
 #include "DoorState.h"
+#include "KeypadInput.h"
 #include "Alarm.h"
 
 #if !defined(CONFIG_IDF_TARGET_ESP32S3)
@@ -25,6 +26,8 @@ class DoorHardware {
     esp_timer_handle_t timer = nullptr;
     QueueHandle_t events = nullptr;
     DoorState state;
+    KeyFilter exitButton;
+    static constexpr gpio_num_t exitPin = static_cast<gpio_num_t>(Config::EXIT_PIN);
     Alarm alarm;
     uint32_t checkout = 0;
     uint32_t ackVersion = 0;
@@ -48,7 +51,12 @@ class DoorHardware {
         if (changed) lastChangeUs = us;
         if (wasOn && !state.energised) gpio_set_level(output, off);
         const int64_t ms = us / 1000;
-        if (waiting && state.closed && state.rawClosed &&
+        // Jalur lokal tetap berjalan selama TLS/MQTT menunggu jaringan.
+        if (exitButton.update(gpio_get_level(exitPin) == 0 ? 'E' : 0,
+                              uint32_t(ms), Config::DEBOUNCE_MS)) {
+            startPulse(uint32_t(ms), true);
+        }
+        if (waiting && !state.energised && state.closed && state.rawClosed &&
             uint32_t(ms) - state.changedAt >= Config::HALL_DEBOUNCE_MS) {
             if (gpio_set_level(output, off) == ESP_OK) {
                 relayFault = false;
@@ -78,6 +86,23 @@ class DoorHardware {
         }
     }
 
+    // Pemanggil memegang mux. Tombol keluar tetap tersedia saat checkout.
+    const char *startPulse(uint32_t now, bool direct) {
+        const char *error = state.start(readClosed(), now, Config::HALL_DEBOUNCE_MS, direct);
+        if (!error && gpio_set_level(output, Config::RELAY_ACTIVE_LEVEL) != ESP_OK) {
+            gpio_set_level(output, off);
+            state.energised = false;
+            relayFaultPending = true;
+            error = "GPIO relay gagal";
+        }
+        if (!error && direct && finishMode) {
+            waiting = ackDue = true;
+            started = esp_timer_get_time() / 1000;
+            ++ackVersion;
+        }
+        return error;
+    }
+
 public:
     bool begin() {
         // Isi latch sebelum mengaktifkan driver output, lalu tegaskan keadaan OFF.
@@ -95,6 +120,10 @@ public:
         pin.mode = GPIO_MODE_INPUT;
         if (Config::HALL_CLOSED_LEVEL == LOW) pin.pull_up_en = GPIO_PULLUP_ENABLE;
         else pin.pull_down_en = GPIO_PULLDOWN_ENABLE;
+        if (gpio_config(&pin) != ESP_OK) return false;
+        pin.pin_bit_mask = 1ULL << Config::EXIT_PIN;
+        pin.pull_up_en = GPIO_PULLUP_ENABLE;
+        pin.pull_down_en = GPIO_PULLDOWN_DISABLE;
         if (gpio_config(&pin) != ESP_OK) return false;
         events = xQueueCreate(16, sizeof(DoorReading));
         if (!events) return false;
@@ -191,17 +220,29 @@ public:
         return why;
     }
 
-    const char *unlock() {
+    const char *lock() {
         if (!ready) return "Timer atau GPIO belum siap";
         portENTER_CRITICAL(&mux);
-        const char *error = waiting ? "Menunggu penutupan pintu" :
-            state.start(readClosed(), static_cast<uint32_t>(esp_timer_get_time()/1000),
-                        Config::HALL_DEBOUNCE_MS);
-        if (!error && gpio_set_level(output, Config::RELAY_ACTIVE_LEVEL) != ESP_OK) {
-            gpio_set_level(output, off);
-            state.energised = false;
+        const uint32_t now = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+        const char *error = nullptr;
+        if (!state.known || !state.closed || !state.rawClosed || !readClosed() ||
+            now - state.changedAt < Config::HALL_DEBOUNCE_MS) {
+            error = "Pintu belum tertutup stabil";
+        } else if (gpio_set_level(output, off) != ESP_OK) {
             error = "GPIO relay gagal";
+        } else {
+            // Pertahankan jeda pulsa sebelumnya meskipun pulsa dihentikan lebih awal.
+            state.energised = false;
         }
+        portEXIT_CRITICAL(&mux);
+        return error;
+    }
+
+    const char *unlock(bool direct = false) {
+        if (!ready) return "Timer atau GPIO belum siap";
+        portENTER_CRITICAL(&mux);
+        const char *error = waiting && !direct ? "Menunggu penutupan pintu" :
+            startPulse(static_cast<uint32_t>(esp_timer_get_time()/1000), direct);
         portEXIT_CRITICAL(&mux);
         return error;
     }

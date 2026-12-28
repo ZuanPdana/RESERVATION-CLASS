@@ -31,6 +31,7 @@ inline bool commandUuid(const char *value) {
 struct ManualCommand {
     char id[37] = {};
     uint32_t finishId = 0;
+    bool lockRequested = false;
     time_t issued = 0;
     time_t expires = 0;
     const char *error = nullptr;
@@ -47,7 +48,8 @@ struct ManualCommand {
         error = nullptr;
         finishId = doc["action"] == "finish_reservation" && doc["reservation_id"].is<uint32_t>()
             ? doc["reservation_id"].as<uint32_t>() : 0;
-        if (!finishId && doc["action"] != "unlock") error = "Aksi tidak didukung";
+        lockRequested = doc["action"] == "lock";
+        if (!finishId && !lockRequested && doc["action"] != "unlock") error = "Aksi tidak didukung";
         else if (!doc["pairing_revision"].is<uint32_t>() || revision == 0 ||
                  doc["pairing_revision"].as<uint32_t>() != revision)
             error = "Revisi pasangan tidak sesuai";

@@ -2,6 +2,37 @@
 
 Firmware untuk keypad I²C, sensor pintu magnetik digital dan satu relay solenoid DC. ESP32-S3 membaca posisi pintu melalui GPIO 4. GPIO 5 memberi pulsa ke modul relay setelah Laravel menyetujui akses keypad atau pengelola mengirim perintah buka yang sah.
 
+## Siapkan Config.h
+
+Untuk instalasi baru, salin [src/Config.h.example](src/Config.h.example) ke `src/Config.h`. Jalankan dari folder yang berisi `platformio.ini` di PowerShell. Perintah ini mempertahankan konfigurasi yang sudah ada.
+
+```powershell
+if (-not (Test-Path -LiteralPath .\src\Config.h)) {
+    Copy-Item -LiteralPath .\src\Config.h.example -Destination .\src\Config.h
+}
+```
+
+Edit hanya `src/Config.h` untuk perangkat Anda. Simpan kata sandi di komputer lokal. Contoh memakai `BENCH_TEST = true` agar jaringan mati selama uji meja. Tombol keluar tetap aktif. Lepaskan solenoid sebelum menguji.
+
+Ikuti [panduan pairing](#pairing) setelah memeriksa sambungan dan menguji sensor.
+
+## Tombol keluar dan LCD 16×2
+
+Hubungkan tombol tekan sesaat NO di sisi dalam antara GPIO 7 dan GND. Pull-up internal aktif. Tombol yang tertahan saat boot harus dilepas sebelum digunakan. Tombol lokal dan perintah MQTT `unlock` yang sah memberi pulsa 2 detik tanpa menunggu Hall, termasuk saat pintu terbuka. Selama jeda 5 detik sejak awal pulsa, tekanan baru diabaikan. Tombol bekerja tanpa internet dan tetap aktif dalam BENCH_TEST. Sediakan pembuka mekanis independen untuk keadaan darurat.
+
+LCD LiquidCrystal_I2C memakai alamat 0x27, keypad 0x21. Keduanya berbagi GPIO 8 (SDA) dan GPIO 9 (SCL). Untuk backpack LCD dengan pull-up 5 V, gunakan level shifter I²C dua arah dengan sisi LV 3,3 V di ESP32 dan keypad, sisi HV 5 V di LCD dan GND bersama. Jangan hubungkan sinyal 5 V langsung ke ESP32. Sesuaikan LCD_ADDRESS di src/Config.h bila alamat berbeda, misalnya 0x3F.
+
+Uji tanpa solenoid. Pantau Serial 115200 saat boot. Pastikan LCD menampilkan status, kode disamarkan, dan tombol yang ditahan hanya menghasilkan satu pulsa, termasuk saat Wi-Fi mati. Jika LCD tidak terdeteksi, periksa alamat dan kabel lalu restart. Pembaruan LCD dapat tertunda selama koneksi jaringan.
+
+## Integrasi lokal dengan reservasi_kelas
+
+Perangkat A304 memakai revisi pasangan 2. Laravel lokal sudah mengirim jadwal dan memisahkan ID publisher serta subscriber. Lewati kedua patch lama di bawah. Jalankan `php artisan mqtt:subscribe` dan `php artisan schedule:work` di terminal terpisah dari root Laravel.
+
+1. Uji dengan solenoid dilepas. Pastikan Hall melaporkan posisi yang benar dan pulsa buka berakhir otomatis.
+2. Untuk pengujian terisolasi, tambahkan A304 ke daftar `DOOR_LOCK_SUPPORTED_DEVICE_IDS` di .env Laravel. Jika belum ada, gunakan `DOOR_LOCK_SUPPORTED_DEVICE_IDS=A304`. Jalankan `php artisan config:clear` dan mulai ulang proses Laravel yang persisten.
+3. Saat pintu tertutup stabil, kirim Kunci dari web. Periksa log `LOCK: relay OFF`, ACK `executed` dan pembaruan sensor. Saat pintu terbuka atau sensor belum stabil, firmware menolak perintah. ACK hanya mengonfirmasi penulisan GPIO, posisi baut tetap tidak diketahui.
+4. Aktifkan fitur di produksi setelah pengujian berhasil. Web lokal mengirim jadwal alarm tanpa `active_id` dan belum menerbitkan `finish_reservation`.
+
 ## Penyelesaian reservasi
 
 Perintah `finish_reservation` memerlukan backend Laravel yang kompatibel dari paket Reservasi-Selesai, termasuk jadwal dengan `active_id` dan subscriber yang mengirim perintah serta menerima ACK. Firmware saja tidak menambahkan fitur tersebut ke web.
@@ -69,7 +100,7 @@ Jika memakai kunci geser yang tidak boleh menonjol saat daun pintu terbuka, hent
 
 **PlatformIO** — buka direktori proyek yang memuat `platformio.ini`. Profil `esp32-s3-devkitc-1` memakai flash QIO 16 MB dan PSRAM OPI. Pastikan konfigurasi ini sesuai modul Anda sebelum upload. Gunakan Build, Upload dan Monitor. Konfigurasi memakai port serial UART 115200 baud. Jika hanya terhubung lewat USB native, gunakan pengaturan USB CDC On Boot yang sesuai board.
 
-PlatformIO memasang pustaka PCF8574, MQTT dan ArduinoJson sesuai `platformio.ini`.
+PlatformIO memasang pustaka PCF8574, LiquidCrystal_I2C, MQTT dan ArduinoJson sesuai `platformio.ini`.
 
 Semua pengaturan pengguna ada di **`src/Config.h`**.
 
@@ -77,27 +108,47 @@ Semua pengaturan pengguna ada di **`src/Config.h`**.
 2. Dekatkan magnet. Pastikan muncul `Hall: PINTU TERTUTUP`. Jauhkan magnet dan periksa `Hall: PINTU TERBUKA`. Pembacaan disaring selama 60 ms. Ulangi beberapa kali. Pastikan posisi magnet dan polaritas benar.
 3. Untuk uji relay tanpa solenoid, simulasikan pintu tertutup, tunggu pembacaan stabil, lalu kirim satu huruf besar `U` dari Serial Monitor. Pastikan LED relay menyala lalu padam setelah sekitar 2 detik. Tunggu 5 detik dari awal pulsa sebelum mengulang.
 4. Ulangi uji dan jauhkan magnet saat pulsa masih aktif. Relay harus padam ketika posisi terbuka stabil. Saat pintu terbuka, pengiriman `U` harus ditolak. Uji juga kontak NO dengan multimeter saat sisi beban tanpa catu.
-5. **Kembalikan `BENCH_TEST = false` dan unggah ulang sebelum dipakai di pintu.** Perintah Serial untuk membuka kunci hanya tersedia dalam mode uji. Dengan kredensial contoh dan mode uji mati, Hall dan keypad masih terbaca secara lokal, sedangkan pembukaan akses dinonaktifkan.
+5. **Kembalikan `BENCH_TEST = false` dan unggah ulang sebelum dipakai di pintu.** Perintah Serial untuk membuka kunci hanya tersedia dalam mode uji. Dengan kredensial contoh dan mode uji mati, Hall dan keypad masih terbaca secara lokal, akses web dinonaktifkan dan tombol keluar tetap aktif.
 
 Pulsa bawaan `UNLOCK_MS = 2000`. Waktu minimum antara awal dua pulsa `COOLDOWN_MS = 5000`. Sesuaikan keduanya dengan batas kerja kumparan. Timer membaca Hall dan mengendalikan batas pulsa tiap 10 ms secara terpisah dari MQTT. Gunakan pembatas waktu perangkat keras bila beban harus terlindung dari perangkat lunak yang berhenti atau kontak relay yang gagal.
 
-## 3. Hubungkan ke Laravel dan EMQX
+<a id="pairing"></a>
+
+## 3. Pairing ESP32 dengan ruangan di Laravel
+
+1. Masuk sebagai Admin, buka **Perangkat**, lalu pilih perangkat aktif. Jika perangkat belum terdaftar, tambahkan dan simpan kredensial perangkat yang diberikan web.
+2. Periksa **Pasangan**. Jika ruangannya sudah benar, langsung lanjut ke langkah 4. Untuk memasangkan perangkat baru, buka **Pasangan ruangan**, pilih **Pasangkan ke ruangan**, pilih ruangan tujuan, lalu klik **Pasangkan**.
+3. Jika memindahkan perangkat, gunakan **Pindahkan ke ruangan**. Periksa perangkat dan ruangan yang akan diganti sebelum memilih **Konfirmasi Pemindahan**. Pergantian pasangan membatalkan perintah yang tertunda.
+4. Di **Riwayat pasangan**, cari baris ruangan aktif yang belum memiliki tanggal **Dilepas**. Salin angka **Revisi** dari baris itu. Cek ulang setiap kali memasangkan ulang atau memindahkan perangkat.
+5. Isi pengaturan berikut di `src/Config.h`. Nilai A304 dan revisi 2 hanya contoh. Gunakan ID perangkat persis seperti di web, termasuk huruf besar dan kecil.
+
+| Pengaturan | Nilai yang diisi |
+|---|---|
+| `DEVICE_ID` | `"A304"`, tanpa awalan `device-` |
+| `PAIRING_REVISION` | `2`, angka tanpa tanda kutip dari riwayat aktif |
+| `WIFI_SSID`, `WIFI_PASSWORD` | Nama dan kata sandi Wi-Fi perangkat |
+| `MQTT_HOST`, `MQTT_PORT` | Host deployment EMQX tanpa skema dan port TLS, biasanya `8883` |
+| `MQTT_PASSWORD` | Kata sandi akun perangkat `device-A304` di EMQX |
+| `BENCH_TEST` | `false` setelah uji meja selesai |
+
+6. Cocokkan akun dan izin MQTT di bawah. Jalankan subscriber dan scheduler Laravel, lalu **Build → Upload → Monitor** di PlatformIO dengan baud 115200. Ulangi unggah setiap kali mengubah konfigurasi.
+7. Pastikan Serial menampilkan `MQTT siap` dan web menampilkan **Terhubung**. Gerakkan magnet dan periksa perubahan posisi pintu di ruangan yang dipilih. Dengan solenoid masih dilepas, uji **Buka Kunci** dan periksa ACK. Jika status online tetapi perintah ditolak, cocokkan revisi dan waktu perangkat. Jika log Laravel menunjukkan `Unauthorized`, cek akun backend di EMQX sebelum mencoba lagi.
+
+### Akun dan izin MQTT
 
 1. Gunakan deployment EMQX privat dengan TLS. Atur `EMQX_TRANSPORT=php` di Laravel. Pastikan host, port, TLS dan akun backend pada halaman pengaturan EMQX sudah benar. Pengaturan tersimpan dari web dapat mengesampingkan nilai lingkungan.
-2. Dari halaman perangkat Admin, pilih perangkat aktif dan pasangkan dengan ruang. Gunakan `DEVICE_ID` sesuai web, misalnya `ESP-A101`. Isi `PAIRING_REVISION` sesuai kolom **Revisi** di **Riwayat pasangan** pada baris pasangan aktif. Perbarui sesudah pemasangan ulang.
-3. Di `Config.h`, isi `WIFI_SSID`, `WIFI_PASSWORD`, `MQTT_HOST` berupa hostname tanpa skema atau path, `MQTT_PORT` umumnya 8883 dan `MQTT_PASSWORD` khusus perangkat. Simpan salinan berkredensial secara privat. Sesuaikan PEM di `RootCA.h` jika CA broker berbeda. Izinkan NTP agar validasi sertifikat dan masa berlaku perintah berjalan.
-4. Di EMQX, buat akun terpisah untuk setiap perangkat. Username sekaligus client ID firmware dibuat dengan awalan `device-`, misalnya `device-ESP-A101`. Password harus cocok dengan akun di broker. Akun Laravel harus berbeda dari akun ESP32. Broker publik `broker.emqx.io` diblokir firmware.
-5. Terapkan izin per akun sesuai tabel. Gunakan QoS 1, tanpa retain. Tolak akses lainnya, terutama publish perangkat ke topik perintah atau keputusan. Hindari konfigurasi umum yang mengizinkan semua akun ke semua topik.
+2. Di EMQX, buat akun terpisah untuk setiap perangkat. Username sekaligus client ID firmware dibuat dengan awalan `device-`, misalnya `device-A304`. Password harus cocok dengan akun di broker. Akun Laravel harus berbeda dari akun ESP32. Broker publik `broker.emqx.io` diblokir firmware.
+3. Ganti A304 dengan ID perangkat Anda. Pastikan CA di `src/RootCA.h` sesuai dan NTP dapat diakses. Terapkan izin per akun sesuai tabel. Gunakan QoS 1, tanpa retain. Tolak akses lainnya, terutama publish perangkat ke topik perintah atau keputusan. Hindari konfigurasi umum yang mengizinkan semua akun ke semua topik.
 
 | Topik contoh | ESP32-S3 | Laravel |
 | --- | --- | --- |
-| `rooms/v1/devices/ESP-A101/presence` | Publish | Subscribe |
-| `rooms/v1/devices/ESP-A101/access/request` | Publish | Subscribe |
-| `rooms/v1/devices/ESP-A101/access/result` | Subscribe | Publish |
-| `rooms/v1/devices/ESP-A101/event` | Publish | Subscribe |
-| `rooms/v1/devices/ESP-A101/command` | Subscribe | Publish |
-| `rooms/v1/devices/ESP-A101/schedule` | Subscribe | Publish |
-| `rooms/v1/devices/ESP-A101/ack` | Publish | Subscribe |
+| `rooms/v1/devices/A304/presence` | Publish | Subscribe |
+| `rooms/v1/devices/A304/access/request` | Publish | Subscribe |
+| `rooms/v1/devices/A304/access/result` | Subscribe | Publish |
+| `rooms/v1/devices/A304/event` | Publish | Subscribe |
+| `rooms/v1/devices/A304/command` | Subscribe | Publish |
+| `rooms/v1/devices/A304/schedule` | Subscribe | Publish |
+| `rooms/v1/devices/A304/ack` | Publish | Subscribe |
 
 Akun backend memerlukan filter langganan dengan `+` pada posisi ID perangkat untuk empat topik Subscribe. Batasi ESP32 hanya ke ID miliknya. Jalankan `php artisan config:clear` setelah memperbarui konfigurasi Laravel. Jalankan aplikasi web, lalu di dua terminal terpisah dari root Laravel, jalankan `php artisan mqtt:subscribe` dan `php artisan schedule:work`. Hindari menjalankan dua subscriber dengan ID klien sama.
 
@@ -126,7 +177,7 @@ Keypad tetap menggunakan PCF8574 alamat `0x21`, SDA 8 dan SCL 9 pada 100 kHz. P0
 | P3 | A | 3 | 2 | 1 |
 
 - Tekan `#` tanpa angka untuk mode Enter atau enam digit lalu `#` untuk mode kode. `*` menghapus satu angka, `A` mengosongkan input. PIN tidak dicetak. Ketentuan reservasi dan izin akses mengikuti Laravel.
-- Relay hanya aktif setelah respons `allow` untuk ID permintaan yang cocok dalam 5 detik atau perintah pengelola `unlock` dengan revisi dan waktu yang sah. Saat input sensor belum stabil, pintu sudah terbuka, atau relay masih dalam jeda, pulsa ditolak.
+- Akses keypad memerlukan pintu tertutup stabil dan respons `allow` untuk ID permintaan yang cocok dalam 5 detik. Uji juga tombol keluar dan perintah pengelola `unlock` saat Hall terbuka. Keduanya tetap harus memberi pulsa setelah jeda selesai. Perintah `lock` tetap memerlukan pintu tertutup stabil.
 - Untuk tombol Buka Kunci di web, tunggu perangkat online dan NTP tersinkron. Perintah pengelola memakai UUID, masa berlaku maksimal 5 detik dan pemeriksaan urutan. ACK `executed` berarti pulsa relay sudah diperintahkan. Periksa kejadian Hall untuk mengetahui apakah pintu benar-benar dibuka.
 - Status Hall dikirim pada koneksi awal, setiap perubahan stabil, setelah tersambung kembali dan setiap 120 detik. Contoh isi topik `event` berikut memakai UTC. Saat perangkat offline, web menerima kondisi terkini setelah tersambung kembali. Riwayat lengkap saat offline tidak disimpan.
 - Firmware mengirim heartbeat tiap 30 detik. Saat koneksi hilang, permintaan akses yang belum selesai dibatalkan. Logika insiden pintu terbuka mengikuti `DeviceTelemetry` di Laravel.
